@@ -12,12 +12,13 @@ model Certificate {
   recipientName    String
   recipientEmail   String
   activityTitle    String
-  activityType     String   // Ex: "COURSE", "EVENT", "LECTURE", "TRAINING"
-  issuerName       String   // Ex: "EduHub", "WTISC Quixadá"
+  activityType     String
+  issuerName       String
   workloadHours    Int?
   issuedAt         DateTime @default(now())
-  metadata         Json?    // Campo extensível para dados específicos do consumidor
+  metadata         Json?
 
+  @@unique([recipientEmail, activityTitle, issuerName])
   @@index([recipientEmail])
   @@index([issuerName])
   @@map("certificates")
