@@ -30,3 +30,8 @@ coverage/
 
 .DS_Store
 Thumbs.db
+
+wtisc-events-web/
+techtrain-portal/
+examples/wtisc-events-web/
+examples/techtrain-portal/

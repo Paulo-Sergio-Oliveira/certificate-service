@@ -7,8 +7,8 @@
     "dev": "tsx watch src/server.ts",
     "build": "tsc",
     "start": "node dist/server.js",
-    "demo:events": "tsx examples/event-system-demo.ts",
-    "demo:eduhub": "tsx examples/eduhub-simulator-demo.ts"
+    "demo:events": "tsx examples/cli/event-system-demo.ts",
+    "demo:eduhub": "tsx examples/cli/eduhub-simulator-demo.ts"
   },
   "keywords": [],
   "author": "",
