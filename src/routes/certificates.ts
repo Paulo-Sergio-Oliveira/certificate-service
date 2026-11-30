@@ -2,10 +2,12 @@ import { FastifyInstance } from 'fastify';
 import { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { BrokenCircuitError } from 'cockatiel';
 import { z } from 'zod';
-import { prisma } from '../lib/prisma';
-import { executeWithResilience } from '../resilience/db-policy';
-import { generateVerificationCode } from '../utils/code-generator';
-import { generateCertificatePdfBuffer } from '../utils/pdf-generator';
+import { CertificateRepository } from '../repositories/certificate-repository';
+import {
+  CertificateEmissionService,
+  CertificateNotFoundError,
+  DuplicateCertificateError,
+} from '../services/certificate-emission';
 
 const certificateResponseSchema = z.object({
   id: z.string().uuid(),
@@ -33,16 +35,30 @@ function formatCertificate(cert: any) {
   };
 }
 
+function handleInfrastructureError(err: unknown, reply: any, fallbackMessage: string) {
+  const isCircuitOpen = err instanceof BrokenCircuitError;
+  return reply.status(503).send({
+    error: isCircuitOpen ? 'CIRCUIT_OPEN' : 'DATABASE_UNAVAILABLE',
+    message: isCircuitOpen
+      ? 'Circuito aberto: o serviço de persistência está temporariamente indisponível.'
+      : fallbackMessage,
+  });
+}
+
 export async function certificateRoutes(app: FastifyInstance) {
   const server = app.withTypeProvider<ZodTypeProvider>();
 
-  // Parte de emissão de certificado
+  // Injeção de dependência: Rota -> Emissão -> Repositório
+  const repository = new CertificateRepository();
+  const emissionService = new CertificateEmissionService(repository);
+
+  // 1. Emitir certificado
   server.post(
     '/api/v1/certificates',
     {
       schema: {
         tags: ['Certificados'],
-        summary: 'Emite um novo certificado genérico',
+        summary: 'Emite um novo certificado genérico (bloqueia duplicidades)',
         body: z.object({
           recipientName: z.string().min(2),
           recipientEmail: z.string().email(),
@@ -54,44 +70,32 @@ export async function certificateRoutes(app: FastifyInstance) {
         }),
         response: {
           201: certificateResponseSchema,
+          409: errorResponseSchema,
           503: errorResponseSchema,
         },
       },
     },
     async (request, reply) => {
-      const data = request.body;
-      const verificationCode = generateVerificationCode();
-
       try {
-        const created = await executeWithResilience(() =>
-          prisma.certificate.create({
-            data: {
-              verificationCode,
-              recipientName: data.recipientName,
-              recipientEmail: data.recipientEmail,
-              activityTitle: data.activityTitle,
-              activityType: data.activityType,
-              issuerName: data.issuerName,
-              workloadHours: data.workloadHours,
-              metadata: data.metadata ? (data.metadata as any) : undefined,
-            },
-          })
-        );
-
+        const created = await emissionService.issue(request.body);
         return reply.status(201).send(formatCertificate(created));
       } catch (err) {
-        const isCircuitOpen = err instanceof BrokenCircuitError;
-        return reply.status(503).send({
-          error: isCircuitOpen ? 'CIRCUIT_OPEN' : 'DATABASE_UNAVAILABLE',
-          message: isCircuitOpen
-            ? 'Circuito aberto: o serviço de persistência está temporariamente indisponível.'
-            : 'Falha ao emitir certificado após múltiplas tentativas.',
-        });
+        if (err instanceof DuplicateCertificateError) {
+          return reply.status(409).send({
+            error: 'CERTIFICATE_ALREADY_EXISTS',
+            message: err.message,
+          });
+        }
+        return handleInfrastructureError(
+          err,
+          reply,
+          'Falha ao emitir certificado após múltiplas tentativas.'
+        );
       }
     }
   );
 
-  // Aqui é a listagem de certificados com filtros opcionais
+  // 2. Listar certificados
   server.get(
     '/api/v1/certificates',
     {
@@ -110,32 +114,20 @@ export async function certificateRoutes(app: FastifyInstance) {
       },
     },
     async (request, reply) => {
-      const { recipientEmail, issuerName, activityType } = request.query;
-
       try {
-        const certificates = await executeWithResilience(() =>
-          prisma.certificate.findMany({
-            where: {
-              ...(recipientEmail && { recipientEmail }),
-              ...(issuerName && { issuerName }),
-              ...(activityType && { activityType }),
-            },
-            orderBy: { issuedAt: 'desc' },
-          })
-        );
-
+        const certificates = await emissionService.list(request.query);
         return reply.status(200).send(certificates.map(formatCertificate));
       } catch (err) {
-        const isCircuitOpen = err instanceof BrokenCircuitError;
-        return reply.status(503).send({
-          error: isCircuitOpen ? 'CIRCUIT_OPEN' : 'DATABASE_UNAVAILABLE',
-          message: 'Não foi possível consultar os certificados no momento.',
-        });
+        return handleInfrastructureError(
+          err,
+          reply,
+          'Não foi possível consultar os certificados no momento.'
+        );
       }
     }
   );
 
-  // Parte de validação de certificado pelo código de verificação
+  // 3. Validar certificado pelo código
   server.get(
     '/api/v1/certificates/verify/:code',
     {
@@ -156,37 +148,29 @@ export async function certificateRoutes(app: FastifyInstance) {
       },
     },
     async (request, reply) => {
-      const { code } = request.params;
-
       try {
-        const certificate = await executeWithResilience(() =>
-          prisma.certificate.findUnique({
-            where: { verificationCode: code.toUpperCase() },
-          })
-        );
-
-        if (!certificate) {
-          return reply.status(404).send({
-            error: 'CERTIFICATE_NOT_FOUND',
-            message: `Nenhum certificado encontrado com o código ${code}.`,
-          });
-        }
-
+        const certificate = await emissionService.verify(request.params.code);
         return reply.status(200).send({
           valid: true,
           certificate: formatCertificate(certificate),
         });
       } catch (err) {
-        const isCircuitOpen = err instanceof BrokenCircuitError;
-        return reply.status(503).send({
-          error: isCircuitOpen ? 'CIRCUIT_OPEN' : 'DATABASE_UNAVAILABLE',
-          message: 'Serviço temporariamente indisponível para validação.',
-        });
+        if (err instanceof CertificateNotFoundError) {
+          return reply.status(404).send({
+            error: 'CERTIFICATE_NOT_FOUND',
+            message: err.message,
+          });
+        }
+        return handleInfrastructureError(
+          err,
+          reply,
+          'Serviço temporariamente indisponível para validação.'
+        );
       }
     }
   );
 
-  // Rota que permite gerar e baixar certificado em PDF pelo código de verificação
+  // 4. Gerar e baixar PDF
   server.get(
     '/api/v1/certificates/:code/pdf',
     {
@@ -203,45 +187,27 @@ export async function certificateRoutes(app: FastifyInstance) {
       },
     },
     async (request, reply) => {
-      const { code } = request.params;
-
       try {
-        const certificate = await executeWithResilience(() =>
-          prisma.certificate.findUnique({
-            where: { verificationCode: code.toUpperCase() },
-          })
+        const { buffer, verificationCode } = await emissionService.generatePdf(
+          request.params.code
         );
-
-        if (!certificate) {
-          return reply.status(404).send({
-            error: 'CERTIFICATE_NOT_FOUND',
-            message: `Nenhum certificado encontrado com o código ${code}.`,
-          });
-        }
-
-        const pdfBuffer = await generateCertificatePdfBuffer({
-          verificationCode: certificate.verificationCode,
-          recipientName: certificate.recipientName,
-          activityTitle: certificate.activityTitle,
-          activityType: certificate.activityType,
-          issuerName: certificate.issuerName,
-          workloadHours: certificate.workloadHours,
-          issuedAt: certificate.issuedAt,
-        });
 
         return reply
           .header('Content-Type', 'application/pdf')
-          .header(
-            'Content-Disposition',
-            `inline; filename="${certificate.verificationCode}.pdf"`
-          )
-          .send(pdfBuffer as any);
+          .header('Content-Disposition', `inline; filename="${verificationCode}.pdf"`)
+          .send(buffer as any);
       } catch (err) {
-        const isCircuitOpen = err instanceof BrokenCircuitError;
-        return reply.status(503).send({
-          error: isCircuitOpen ? 'CIRCUIT_OPEN' : 'DATABASE_UNAVAILABLE',
-          message: 'Serviço temporariamente indisponível para geração do PDF.',
-        });
+        if (err instanceof CertificateNotFoundError) {
+          return reply.status(404).send({
+            error: 'CERTIFICATE_NOT_FOUND',
+            message: err.message,
+          });
+        }
+        return handleInfrastructureError(
+          err,
+          reply,
+          'Serviço temporariamente indisponível para geração do PDF.'
+        );
       }
     }
   );
